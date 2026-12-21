@@ -1,0 +1,133 @@
+# DigitalOcean fork-only. Builds/publishes engine images to GHCR.
+# Do not rename to drop the do- prefix; syncs expect fork workflows under do-*.
+name: DO - Publish Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "bake = build from docker-bake.hcl; retag-smoke = retag a public image to verify GHCR"
+        required: true
+        type: choice
+        options:
+          - bake
+          - retag-smoke
+        default: bake
+      bake_target:
+        description: "Bake target (docker/docker-bake.hcl). Ignored for retag-smoke."
+        required: false
+        type: string
+        default: openai
+      runner:
+        description: "Actions runner label. Use a large/self-hosted label for real CUDA bake builds."
+        required: false
+        type: string
+        default: ubuntu-latest
+      source_image:
+        description: "Public image to retag when mode=retag-smoke"
+        required: false
+        type: string
+        default: vllm/vllm-openai:latest
+  push:
+    tags:
+      - "v*"
+      - "do-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_REGISTRY: ghcr.io/digitalocean/vllm
+  IMAGE_NAME: vllm-openai
+
+jobs:
+  publish:
+    if: github.repository == 'digitalocean/vllm'
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 2880
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute tags
+        id: meta
+        run: |
+          set -euo pipefail
+          ref="${GITHUB_REF_NAME//\//-}"
+          echo "floating=${ref}" >> "$GITHUB_OUTPUT"
+          echo "sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE_REGISTRY}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          mode="${{ inputs.mode || 'bake' }}"
+          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+          echo "bake_target=${{ inputs.bake_target || 'openai' }}" >> "$GITHUB_OUTPUT"
+          echo "source_image=${{ inputs.source_image || 'vllm/vllm-openai:latest' }}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        if: steps.meta.outputs.mode == 'bake'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Bake and push
+        if: steps.meta.outputs.mode == 'bake'
+        env:
+          BAKE_TARGET: ${{ steps.meta.outputs.bake_target }}
+          FLOATING: ${{ steps.meta.outputs.floating }}
+          SHA: ${{ steps.meta.outputs.sha }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          # Override bake tags/output so we push to GHCR with floating + immutable tags.
+          docker buildx bake -f docker/docker-bake.hcl "${BAKE_TARGET}" \
+            --set "*.tags=${IMAGE}:${FLOATING},${IMAGE}:${SHA}" \
+            --set "*.output=type=registry" \
+            --set "*.args.COMMIT=${SHA}" \
+            --set "*.args.VLLM_BUILD_COMMIT=${SHA}" \
+            --set "*.args.VLLM_BUILD_PIPELINE=digitalocean-vllm" \
+            --set "*.args.VLLM_BUILD_URL=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --set "*.args.VLLM_IMAGE_TAG=${IMAGE}:${SHA}"
+
+      - name: Retag smoke (no CUDA compile)
+        if: steps.meta.outputs.mode == 'retag-smoke'
+        env:
+          FLOATING: ${{ steps.meta.outputs.floating }}
+          SHA: ${{ steps.meta.outputs.sha }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          SOURCE: ${{ steps.meta.outputs.source_image }}
+        run: |
+          set -euo pipefail
+          docker pull "${SOURCE}"
+          docker tag "${SOURCE}" "${IMAGE}:${FLOATING}"
+          docker tag "${SOURCE}" "${IMAGE}:${SHA}"
+          docker tag "${SOURCE}" "${IMAGE}:smoke-${SHA::12}"
+          docker push "${IMAGE}:${FLOATING}"
+          docker push "${IMAGE}:${SHA}"
+          docker push "${IMAGE}:smoke-${SHA::12}"
+          echo "Published ${IMAGE}:{${FLOATING},${SHA},smoke-${SHA::12}} from ${SOURCE}"
+
+      - name: Summary
+        run: |
+          {
+            echo "## DO publish"
+            echo ""
+            echo "- mode: \`${{ steps.meta.outputs.mode }}\`"
+            echo "- image: \`${{ steps.meta.outputs.image }}\`"
+            echo "- floating tag: \`${{ steps.meta.outputs.floating }}\`"
+            echo "- immutable tag: \`${{ steps.meta.outputs.sha }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
